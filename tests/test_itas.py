@@ -1,0 +1,205 @@
+"""Architecture search: rank-space fusion, forward-only folds, and the PBO gate.
+
+The tests that matter here are the negative ones. A search harness that always
+returns an architecture is worthless — the whole point is that it declines to
+pick when the pool is noise, refuses to train on eras it scores, and reports a
+high PBO when a sweep's winner is a coin flip.
+"""
+from decimal import Decimal
+
+from finsignals import (
+    architecture_ranking,
+    candidate,
+    cross_validate,
+    era_corr,
+    expanding_era_splits,
+    from_config,
+    fuse,
+    pbo,
+    rank_signal,
+    score_eras,
+    search,
+    to_config,
+)
+
+MOM = "finsignals:momentum_252d"
+VOL = "finsignals:volatility_63d"
+NOISE = "finsignals:skew_63d"
+
+
+def panel(**rows: dict[str, str]) -> dict[str, dict[str, Decimal]]:
+    return {t: {c: Decimal(v) for c, v in f.items()} for t, f in rows.items()}
+
+
+def linear_world(n_eras: int = 12, n_tickers: int = 8):
+    """A world where MOM predicts the target exactly and NOISE alternates sign.
+
+    NOISE is not random: it flips direction every era, so it is useless on
+    average while being locally perfect — exactly the trap a greedy search run
+    on one split would fall into.
+    """
+    panels, targets = {}, {}
+    for e in range(n_eras):
+        era = f"2026-01-{e + 1:02d}"
+        flip = 1 if e % 2 == 0 else -1
+        panels[era] = {
+            f"T{i} US": {
+                MOM: Decimal(i),
+                VOL: Decimal(n_tickers - i),
+                NOISE: Decimal(i * flip),
+            }
+            for i in range(n_tickers)
+        }
+        targets[era] = {f"T{i} US": Decimal(i) for i in range(n_tickers)}
+    return panels, targets
+
+
+def test_candidate_ranks_in_unit_interval_and_respects_sign():
+    p = panel(**{"AAA US": {MOM: "1"}, "BBB US": {MOM: "2"}, "CCC US": {MOM: "3"}})
+    up = candidate(p, MOM, 1)
+    assert up == {"AAA US": Decimal("0.25"), "BBB US": Decimal("0.5"),
+                  "CCC US": Decimal("0.75")}
+    # sign -1 reverses the order, and never leaves (0,1)
+    assert candidate(p, MOM, -1) == {"CCC US": Decimal("0.25"), "BBB US": Decimal("0.5"),
+                                     "AAA US": Decimal("0.75")}
+
+
+def test_candidate_drops_tickers_missing_the_concept():
+    p = panel(**{"AAA US": {MOM: "1"}, "BBB US": {VOL: "2"}})
+    assert set(candidate(p, MOM, 1)) == {"AAA US"}
+    assert candidate(p, "finsignals:absent", 1) == {}
+
+
+def test_fuse_is_a_mean_and_neutralises_missing_coverage():
+    a = {"AAA US": Decimal("0.25"), "BBB US": Decimal("0.75")}
+    b = {"AAA US": Decimal("0.75"), "BBB US": Decimal("0.25")}
+    assert fuse([a, b]) == {"AAA US": Decimal("0.5"), "BBB US": Decimal("0.5")}
+    # CCC is absent from both, so it lands on the neutral 1/2
+    c = {"CCC US": Decimal("0.5")}
+    assert fuse([a, c])["CCC US"] == Decimal("0.5")
+    assert fuse([]) == {}
+
+
+def test_fuse_order_independent():
+    a = {"AAA US": Decimal("0.25")}
+    b = {"AAA US": Decimal("0.75")}
+    assert fuse([a, b]) == fuse([b, a])
+
+
+def test_era_corr_is_monotone_invariant_and_signed():
+    signal = {"AAA US": Decimal("1"), "BBB US": Decimal("2"), "CCC US": Decimal("3")}
+    target = {"AAA US": Decimal("10"), "BBB US": Decimal("20"), "CCC US": Decimal("30")}
+    assert era_corr(signal, target) == Decimal(1)
+    # only the order matters: any monotone rescale of the signal scores the same
+    squared = {t: v ** 3 for t, v in signal.items()}
+    assert era_corr(squared, target) == Decimal(1)
+    reversed_signal = {"AAA US": Decimal("3"), "BBB US": Decimal("2"), "CCC US": Decimal("1")}
+    assert era_corr(reversed_signal, target) == Decimal(-1)
+
+
+def test_era_corr_none_when_undecidable():
+    target = {"AAA US": Decimal("1"), "BBB US": Decimal("2"), "CCC US": Decimal("3")}
+    assert era_corr({"AAA US": Decimal("1")}, target) is None       # too few shared
+    assert era_corr({}, {}) is None
+
+
+def test_expanding_splits_never_look_ahead():
+    eras = [f"2026-01-{i:02d}" for i in range(1, 13)]
+    splits = expanding_era_splits(eras, folds=3)
+    assert len(splits) == 3
+    for train, test in splits:
+        assert max(train) < min(test)          # strictly forward, no overlap
+    # the window expands rather than slides, and the last fold reaches the end
+    assert [len(train) for train, _ in splits] == [3, 6, 9]
+    assert splits[-1][1][-1] == eras[-1]
+
+
+def test_expanding_splits_degrade_gracefully():
+    assert expanding_era_splits(["a", "b"], folds=5) == []
+    assert expanding_era_splits([], folds=1) == []
+
+
+def test_search_finds_the_predictive_factor_and_rejects_the_inverted_one():
+    panels, targets = linear_world()
+    eras = sorted(panels)
+    pool = [(MOM, 1), (MOM, -1), (VOL, 1), (VOL, -1)]
+    arch = search(pool, panels, targets, eras, size=3)
+    assert arch, "a pool containing a perfect factor must yield an architecture"
+    # MOM tracks the target and VOL is its mirror image, so both correct
+    # directions are acceptable picks; the inverted ones never are.
+    assert set(arch) <= {(MOM, 1), (VOL, -1)}
+    assert mean_of(score_eras(arch, panels, targets, eras)) == Decimal(1)
+
+
+def test_search_returns_empty_when_no_generator_helps():
+    panels, targets = linear_world(n_eras=4, n_tickers=6)
+    # A pool of one perfectly wrong generator: greedy must decline, not settle.
+    assert search([(MOM, -1)], panels, targets, sorted(panels), size=3) == []
+
+
+def test_search_is_deterministic_and_respects_size():
+    panels, targets = linear_world()
+    pool = [(MOM, 1), (VOL, -1), (NOISE, 1), (NOISE, -1)]
+    first = search(pool, panels, targets, sorted(panels), size=2)
+    assert first == search(list(reversed(pool)), panels, targets, sorted(panels), size=2)
+    assert len(first) <= 2
+
+
+def test_cross_validate_scores_only_on_unseen_eras():
+    panels, targets = linear_world(n_eras=12)
+    folds = cross_validate([(MOM, 1), (NOISE, 1)], panels, targets, folds=3, size=2)
+    assert len(folds) == 3
+    for arch, oos in folds:
+        assert arch and oos is not None
+        assert oos == Decimal(1)  # MOM generalises; the alternating NOISE cannot
+
+
+def test_architecture_ranking_composes_into_the_submission_path():
+    panels, _ = linear_world(n_eras=1, n_tickers=4)
+    era = sorted(panels)[0]
+    scores = architecture_ranking(panels[era], [(MOM, 1)])
+    ranked = rank_signal(scores)
+    assert len(ranked) == 4
+    assert all(Decimal(0) < s < Decimal(1) for s in ranked.values())
+
+
+def test_config_round_trip_is_declarative_and_lossless():
+    arch = [(MOM, 1), (VOL, -1), (MOM, 1)]
+    config = to_config(arch)
+    assert config["layers"][0]["type"] == "generator"
+    assert config["layers"][1] == {"type": "fuser", "method": "rank_mean"}
+    assert from_config(config) == arch
+    assert from_config({}) == []
+
+
+def test_pbo_is_high_when_each_winner_is_tuned_to_its_own_stretch():
+    # Architecture i works only during block i and fails everywhere else — the
+    # textbook overfit. Whichever one tops an in-sample partition is, by
+    # construction, one whose good stretch is missing from the out-of-sample
+    # half, so it lands in the bottom of that ranking every time.
+    blocks, span = 4, 4
+    rows = [
+        [1.0 if j // span == i else -1.0 for j in range(blocks * span)]
+        for i in range(blocks)
+    ]
+    value = pbo(rows, blocks=blocks)
+    assert value is not None and value > 0.5
+
+
+def test_pbo_is_low_when_one_architecture_is_genuinely_better():
+    eras = 16
+    strong = [1.0] * eras
+    weak = [[0.0 + 0.01 * i] * eras for i in range(5)]
+    value = pbo([strong] + weak, blocks=4)
+    assert value == 0.0
+
+
+def test_pbo_declines_on_degenerate_input():
+    assert pbo([[1.0] * 8], blocks=4) is None            # a single architecture
+    assert pbo([[1.0] * 8, [0.0] * 8], blocks=3) is None  # odd block count
+    assert pbo([[1.0] * 2, [0.0] * 2], blocks=4) is None  # fewer eras than blocks
+    assert pbo([[1.0] * 8, [0.0] * 7], blocks=4) is None  # ragged rows
+
+
+def mean_of(values):
+    return sum(values, Decimal(0)) / Decimal(len(values)) if values else None
