@@ -54,22 +54,25 @@ def candidate(panel: Panel, concept: str, sign: int) -> dict[str, Decimal]:
     """One generator's ranking: tickers ranked on ``sign * panel[concept]``.
 
     Tickers missing the concept are dropped rather than defaulted, so a factor
-    is never credited for coverage it does not have. Ranks are ``r/(n+1)``,
-    strictly inside (0,1), ties broken on ticker — the same total order
-    :func:`finsignals.export.rank_signal` uses.
+    is never credited for coverage it does not have. Ranks land in (0,1) and
+    **tied values share the average rank** rather than being split on ticker.
+
+    Splitting them would be the more obvious choice — it is what
+    :func:`finsignals.export.rank_signal` does, and it has to, because a
+    submission needs a total order. But inside the search that same tie-break
+    is poison: it writes alphabetical order into the signal, where the critic
+    cannot tell it apart from information. The clearest symptom is a factor
+    paired with its own inverse, which should fuse to a flat line carrying
+    nothing and instead scored a *perfect* correlation on real data, because
+    both halves smuggled the same ticker order through. Break ties once, at
+    the submission step, and never before.
     """
     raw = {
         ticker: features[concept] * sign
         for ticker, features in panel.items()
         if concept in features
     }
-    ordered = sorted(raw.items(), key=lambda kv: (kv[1], kv[0]))
-    n = len(ordered)
-    out: dict[str, Decimal] = {}
-    with localcontext(prec=PRECISION, rounding=ROUND_HALF_EVEN):
-        for rank, (ticker, _) in enumerate(ordered, start=1):
-            out[ticker] = Decimal(rank) / Decimal(n + 1)
-    return out
+    return _average_ranks(raw)
 
 
 def fuse(rankings: Sequence[dict[str, Decimal]]) -> dict[str, Decimal]:
@@ -108,13 +111,15 @@ def era_corr(signal: dict[str, Decimal], targets: Targets) -> Optional[Decimal]:
     Both sides are rank-transformed and then correlated (Spearman as Pearson on
     ranks), which is what Numerai's correlation rewards and which no monotone
     rescaling of the signal can move. Scored on the tickers present in both.
-    None when fewer than three overlap or either side has no dispersion.
+    None when fewer than three overlap or either side has no dispersion —
+    and dispersion is judged after tie-aware ranking, so a flat signal reads as
+    the nothing it is instead of borrowing an order from the ticker names.
     """
     shared = sorted(set(signal) & set(targets))
     if len(shared) < 3:
         return None
-    x = _ranks({t: signal[t] for t in shared})
-    y = _ranks({t: targets[t] for t in shared})
+    x = _average_ranks({t: signal[t] for t in shared})
+    y = _average_ranks({t: targets[t] for t in shared})
     with localcontext(prec=PRECISION, rounding=ROUND_HALF_EVEN):
         n = Decimal(len(shared))
         mx = sum((x[t] for t in shared), Decimal(0)) / n
@@ -127,11 +132,29 @@ def era_corr(signal: dict[str, Decimal], targets: Targets) -> Optional[Decimal]:
         return cov / (vx * vy).sqrt()
 
 
-def _ranks(values: dict[str, Decimal]) -> dict[str, Decimal]:
-    ordered = sorted(values.items(), key=lambda kv: (kv[1], kv[0]))
-    n = len(ordered)
+def _average_ranks(values: dict[str, Decimal]) -> dict[str, Decimal]:
+    """Ranks in (0,1) where equal values share the mean of the ranks they span.
+
+    Standard rank-with-ties. The property that matters here is what it does to a
+    signal with no dispersion: every entry gets the same rank, so the variance
+    downstream is zero and :func:`era_corr` correctly reports None. Assigning
+    distinct ranks to tied values would instead hand back whatever order the
+    keys happen to sort in.
+    """
+    keys = sorted(values, key=lambda k: (values[k], k))
+    n = len(keys)
+    out: dict[str, Decimal] = {}
     with localcontext(prec=PRECISION, rounding=ROUND_HALF_EVEN):
-        return {t: Decimal(r) / Decimal(n + 1) for r, (t, _) in enumerate(ordered, start=1)}
+        start = 0
+        while start < n:
+            stop = start
+            while stop + 1 < n and values[keys[stop + 1]] == values[keys[start]]:
+                stop += 1
+            shared = (Decimal(start + 1) + Decimal(stop + 1)) / Decimal(2) / Decimal(n + 1)
+            for i in range(start, stop + 1):
+                out[keys[i]] = shared
+            start = stop + 1
+    return out
 
 
 def expanding_era_splits(eras: Sequence[str], folds: int) -> list[tuple[list[str], list[str]]]:
