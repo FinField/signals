@@ -33,6 +33,21 @@ from .factors import (  # noqa: F401
     skew,
     skip_momentum,
 )
+from .itas import (  # noqa: F401
+    TARGET_HORIZON_ERAS,
+    architecture_ranking,
+    candidate,
+    cross_validate,
+    era_corr,
+    expanding_era_splits,
+    from_config,
+    fuse,
+    gate_verdict,
+    pbo,
+    score_eras,
+    search,
+    to_config,
+)
 from .universe import intersect, load_universe  # noqa: F401
 
 __version__ = "0.1.0"

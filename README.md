@@ -97,3 +97,66 @@ feats = factor_facts(f"ticker:{ticker}", field_facts_for(ticker), asof_day="2026
 The standard `feature_facts` pack (momentum_63d / momentum_252d / volatility_63d) is
 unchanged and byte-stable; `factor_facts` is purely additive. Build your model on the
 full factor matrix, or weave the facts back so peers can vote on them.
+
+## Architecture search — which factors, and does the answer survive?
+
+`compose_score` fixes one recipe (`momentum_252d - momentum_63d`) while the zoo above
+mints eleven. Which subset, in which direction, fused how, is an *architecture*, and
+`finsignals.itas` searches it rather than guessing — following
+[Archon](https://arxiv.org/abs/2409.15254): declare the architecture as a config,
+search the space against a held-out objective, gate the winner on a falsifiable test.
+
+| Archon component | here |
+|---|---|
+| generator | one factor + sign → a candidate ranking (`candidate`) |
+| fuser | mean rank across candidates (`fuse`) — rank space, since only order is scored |
+| ranker | `rank_signal`, unchanged |
+| critic | per-era rank correlation with the target (`era_corr`) |
+| verifier | era-wise expanding splits that never train on an era they score, embargoed by the 12-era target horizon (`expanding_era_splits`) |
+| unit test | probability of backtest overfitting, CSCV (`pbo`) |
+
+Search is greedy ensemble selection with replacement over out-of-sample era scores —
+not stacking, not fitted weights, both of which overfit a validation split on data
+this noisy. Everything stays Decimal, so a chosen architecture reproduces to the byte
+and the signals it mints keep stable CIDs; only `pbo` uses float, needing a logit and
+never becoming a fact.
+
+```python
+from finsignals import search, cross_validate, pbo, to_config
+
+pool = [(f"finsignals:{f}", s) for f in ("skipmom_252_21", "reversal_5d", "ma_gap_200")
+        for s in (1, -1)]
+arch = search(pool, panels, targets, train_eras)   # panels: {era: {ticker: {concept: Decimal}}}
+folds = cross_validate(pool, panels, targets)      # searched per fold, 12-era embargo, scored on eras it never saw
+json.dump(to_config(arch), open("architecture.json", "w"))  # commit next to the submission
+```
+
+**Read PBO before shipping.** Sweep enough architectures and one tops the backtest on
+noise alone, so a single hold-out cannot separate selection skill from selection luck.
+`examples/architecture_search.py` shows both outcomes on synthetic data where the right
+answer is known in advance:
+
+```
+signal world — factor_0 predicts the target
+  in-sample      +0.2983
+  out-of-sample  +0.2917   (per fold +0.2757 .. +0.3106)
+  PBO            0.000   SHIP
+
+null world — nothing predicts anything
+  in-sample      +0.0734
+  out-of-sample  -0.0404   (per fold -0.0875 .. -0.0081)
+  PBO            0.657   DO NOT SHIP
+```
+
+The null world still hands you a positive in-sample score. That number is precisely
+what the gate is for. A gate that cannot be computed (`pbo` returns `None`) reads as
+DO NOT SHIP (`gate_verdict`).
+
+**Embargo the folds.** Signals targets are forward returns over 20 or 60 trading days
+(20D2L, 60D2L; payouts score 60D2L), so adjacent weekly eras share most of their target
+window. Ordering the folds is not enough: `cross_validate` drops `TARGET_HORIZON_ERAS`
+(12, the 60D target in weekly eras) from the end of every training block before scoring
+the next one, and skips any fold left with no training eras; pass `embargo=4` when
+searching against 20D targets only. The synthetic example passes `embargo=0` only because
+its eras draw independent targets; on sampled eras, scale the embargo to the sampling
+stride.
