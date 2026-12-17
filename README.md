@@ -112,7 +112,7 @@ search the space against a held-out objective, gate the winner on a falsifiable 
 | fuser | mean rank across candidates (`fuse`) — rank space, since only order is scored |
 | ranker | `rank_signal`, unchanged |
 | critic | per-era rank correlation with the target (`era_corr`) |
-| verifier | era-wise expanding splits that never train on an era they score (`expanding_era_splits`) |
+| verifier | era-wise expanding splits that never train on an era they score, embargoed by the 12-era target horizon (`expanding_era_splits`) |
 | unit test | probability of backtest overfitting, CSCV (`pbo`) |
 
 Search is greedy ensemble selection with replacement over out-of-sample era scores —
@@ -127,7 +127,7 @@ from finsignals import search, cross_validate, pbo, to_config
 pool = [(f"finsignals:{f}", s) for f in ("skipmom_252_21", "reversal_5d", "ma_gap_200")
         for s in (1, -1)]
 arch = search(pool, panels, targets, train_eras)   # panels: {era: {ticker: {concept: Decimal}}}
-folds = cross_validate(pool, panels, targets)      # searched per fold, scored on eras it never saw
+folds = cross_validate(pool, panels, targets)      # searched per fold, 12-era embargo, scored on eras it never saw
 json.dump(to_config(arch), open("architecture.json", "w"))  # commit next to the submission
 ```
 
@@ -143,10 +143,20 @@ signal world — factor_0 predicts the target
   PBO            0.000   SHIP
 
 null world — nothing predicts anything
-  in-sample      +0.0737
-  out-of-sample  -0.0308   (per fold -0.0853 .. +0.0165)
+  in-sample      +0.0734
+  out-of-sample  -0.0404   (per fold -0.0875 .. -0.0081)
   PBO            0.657   DO NOT SHIP
 ```
 
 The null world still hands you a positive in-sample score. That number is precisely
-what the gate is for.
+what the gate is for. A gate that cannot be computed (`pbo` returns `None`) reads as
+DO NOT SHIP (`gate_verdict`).
+
+**Embargo the folds.** Signals targets are forward returns over 20 or 60 trading days
+(20D2L, 60D2L; payouts score 60D2L), so adjacent weekly eras share most of their target
+window. Ordering the folds is not enough: `cross_validate` drops `TARGET_HORIZON_ERAS`
+(12, the 60D target in weekly eras) from the end of every training block before scoring
+the next one, and skips any fold left with no training eras; pass `embargo=4` when
+searching against 20D targets only. The synthetic example passes `embargo=0` only because
+its eras draw independent targets; on sampled eras, scale the embargo to the sampling
+stride.

@@ -16,7 +16,8 @@ fuser            :func:`fuse` — mean rank across candidates (rank space,
 ranker           :func:`finsignals.export.rank_signal`, unchanged
 critic           :func:`era_corr` — per-era rank correlation with the target
 verifier         :func:`expanding_era_splits` — era-wise CV, never trains on
-                 an era at or after the one it scores
+                 an era at or after the one it scores, nor on one whose
+                 target window overlaps it (the embargo)
 unit test        :func:`pbo` — probability of backtest overfitting (CSCV);
                  an architecture that fails the gate does not ship
 ===============  =========================================================
@@ -48,6 +49,16 @@ PRECISION = 28
 # (an ISO Friday, matching Numerai's weekly eras).
 Panel = dict[str, dict[str, Decimal]]
 Targets = dict[str, Decimal]
+
+# How many weekly eras one era's target spans. Numerai Signals targets are
+# forward returns: 20D2L covers 20 trading days after a 2-day lag (4 eras), and
+# payouts are scored on 60D2L, 60 trading days (12 eras) — "Both scores use the
+# Jupiter 60D2L target" (docs.numer.ai/numerai-signals/scoring). An era's target
+# window overlaps those of the next 11 eras, so splits must leave at least that
+# many eras between the last one trained on and the first one scored. The
+# default covers the scored 60D target and therefore the 20D one; pass
+# ``embargo=4`` when searching against 20D targets only.
+TARGET_HORIZON_ERAS = 12
 
 
 def candidate(panel: Panel, concept: str, sign: int) -> dict[str, Decimal]:
@@ -157,7 +168,9 @@ def _average_ranks(values: dict[str, Decimal]) -> dict[str, Decimal]:
     return out
 
 
-def expanding_era_splits(eras: Sequence[str], folds: int) -> list[tuple[list[str], list[str]]]:
+def expanding_era_splits(
+    eras: Sequence[str], folds: int, embargo: int = TARGET_HORIZON_ERAS
+) -> list[tuple[list[str], list[str]]]:
     """The verifier: era-wise splits that only ever test forward in time.
 
     An expanding window — the training block grows and the test block is the
@@ -166,9 +179,22 @@ def expanding_era_splits(eras: Sequence[str], folds: int) -> list[tuple[list[str
     later era's cross section into the training side, and the leak inflates
     every score downstream of it.
 
+    Ordering alone is not enough. An era's target is a forward return that
+    resolves :data:`TARGET_HORIZON_ERAS` eras later, so the last eras of an
+    adjacent training block share most of their target window with the first
+    test eras, and the search is scored partly on returns it trained on.
+    ``embargo`` eras are therefore dropped from the end of every training
+    block, leaving that gap before the test block; the test blocks themselves
+    are unchanged. A fold whose training block the embargo empties is skipped.
+    ``embargo`` counts positions in the sorted era list, so scale it when the
+    eras passed in are a sample rather than consecutive weeks. ``embargo=0``
+    gives the unpurged splits and is only honest when targets do not overlap.
+
     Returns ``folds`` ``(train_eras, test_eras)`` pairs, or fewer when there
     are too few eras to cut that many.
     """
+    if embargo < 0:
+        raise ValueError(f"embargo must be >= 0, got {embargo}")
     ordered = sorted(eras)
     n = len(ordered)
     if folds < 1 or n < folds + 1:
@@ -178,7 +204,7 @@ def expanding_era_splits(eras: Sequence[str], folds: int) -> list[tuple[list[str
         return []
     out = []
     for k in range(1, folds + 1):
-        train = ordered[: block * k]
+        train = ordered[: max(0, block * k - embargo)]
         test = ordered[block * k: block * (k + 1)] if k < folds else ordered[block * k:]
         if train and test:
             out.append((train, test))
@@ -258,17 +284,19 @@ def cross_validate(
     targets: dict[str, Targets],
     folds: int = 4,
     size: int = 8,
+    embargo: int = TARGET_HORIZON_ERAS,
 ) -> list[tuple[list[tuple[str, int]], Optional[Decimal]]]:
     """Search on each training block, score the winner on the eras that follow.
 
     The honest estimate of what a searched architecture is worth: the search
-    never sees the eras it is judged on. A pick that is strong in-sample and
-    weak here is the search fitting era noise, which is the failure mode this
-    whole module exists to catch. Returns one ``(architecture, oos_mean)`` per
-    fold.
+    never sees the eras it is judged on, nor — through ``embargo``, see
+    :func:`expanding_era_splits` — any era whose target window overlaps theirs.
+    A pick that is strong in-sample and weak here is the search fitting era
+    noise, which is the failure mode this whole module exists to catch. Returns
+    one ``(architecture, oos_mean)`` per fold the embargo leaves standing.
     """
     out = []
-    for train, test in expanding_era_splits(sorted(panels), folds):
+    for train, test in expanding_era_splits(sorted(panels), folds, embargo=embargo):
         arch = search(generators, panels, targets, train, size=size)
         out.append((arch, mean(score_eras(arch, panels, targets, test)) if arch else None))
     return out
@@ -320,6 +348,19 @@ def pbo(performance: Sequence[Sequence[float]], blocks: int = 8) -> Optional[flo
 
 def _slice_mean(row: Sequence[float], index: Sequence[int]) -> float:
     return sum(row[i] for i in index) / len(index) if index else 0.0
+
+
+def gate_verdict(gate: Optional[float], threshold: float = 0.2) -> str:
+    """Render a :func:`pbo` reading as ``"<value>   SHIP"`` or ``DO NOT SHIP``.
+
+    Fails closed: :func:`pbo` returns None when it cannot judge — too few
+    architectures or eras, or ragged rows because :func:`score_eras` skipped an
+    unscorable era for some architectures and not others — and a sweep the gate
+    could not judge does not ship.
+    """
+    if gate is None:
+        return f"{'n/a':<5}   DO NOT SHIP"
+    return f"{gate:.3f}   {'SHIP' if gate < threshold else 'DO NOT SHIP'}"
 
 
 def to_config(arch: Sequence[tuple[str, int]]) -> dict:

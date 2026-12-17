@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from finsignals.itas import (  # noqa: E402
     cross_validate,
+    gate_verdict,
     mean,
     pbo,
     score_eras,
@@ -76,7 +77,10 @@ def report(label: str, predictive: bool, seed: int) -> None:
     chosen = search(POOL, panels, targets, eras, size=6)
     in_sample = mean(score_eras(chosen, panels, targets, eras)) if chosen else None
 
-    folds = cross_validate(POOL, panels, targets, folds=4, size=6)
+    # embargo=0 only because these synthetic eras draw independent targets, so
+    # no two target windows overlap. Real eras keep the default embargo of
+    # TARGET_HORIZON_ERAS: a 20- or 60-trading-day target leaks across weekly eras.
+    folds = cross_validate(POOL, panels, targets, folds=4, size=6, embargo=0)
     out_of_sample = [float(o) for _, o in folds if o is not None]
 
     # Every single-factor architecture, scored per era: the candidate set the
@@ -92,7 +96,7 @@ def report(label: str, predictive: bool, seed: int) -> None:
         spread = f"{min(out_of_sample):+.4f} .. {max(out_of_sample):+.4f}"
         print(f"  out-of-sample  {sum(out_of_sample) / len(out_of_sample):+.4f}"
               f"   (per fold {spread})")
-    print(f"  PBO            {gate:.3f}   {'SHIP' if gate < 0.2 else 'DO NOT SHIP'}")
+    print(f"  PBO            {gate_verdict(gate)}")
     if chosen and predictive:
         print(f"  config         {to_config(chosen)['layers'][0]['factors']}")
 

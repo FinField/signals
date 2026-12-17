@@ -34,6 +34,7 @@ from .factors import (  # noqa: F401
     skip_momentum,
 )
 from .itas import (  # noqa: F401
+    TARGET_HORIZON_ERAS,
     architecture_ranking,
     candidate,
     cross_validate,
@@ -41,6 +42,7 @@ from .itas import (  # noqa: F401
     expanding_era_splits,
     from_config,
     fuse,
+    gate_verdict,
     pbo,
     score_eras,
     search,
